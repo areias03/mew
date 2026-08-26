@@ -1,3 +1,11 @@
+//! Merging several [`Model`]s into a single [`Community`] sharing one medium
+//! compartment.
+//!
+//! Every member-local identifier is namespaced with an origin prefix so that two
+//! members carrying the same reaction, metabolite or locus tag stay distinct.
+//! Extracellular metabolites are the deliberate exception: they collapse into a
+//! shared medium compartment `m`, which is what couples members together.
+
 use crate::model::*;
 use std::collections::HashMap;
 
@@ -5,7 +13,7 @@ pub enum CommunityError {
     IoError(std::io::Error),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Community {
     pub name: Option<String>,
     pub members: Vec<Model>,
@@ -13,17 +21,14 @@ pub struct Community {
     pub species: Vec<Species>,
     pub parameters: Vec<Parameter>,
     pub reactions: Vec<Reaction>,
+    pub gene_products: Vec<GeneProduct>,
 }
 
 impl Community {
     pub fn new(name: Option<String>) -> Self {
         Community {
             name,
-            members: Vec::new(),
-            compartments: Vec::new(),
-            species: Vec::new(),
-            parameters: Vec::new(),
-            reactions: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -47,6 +52,10 @@ impl Community {
         self.reactions.push(reaction);
     }
 
+    pub fn add_gene_product(&mut self, gene_product: GeneProduct) {
+        self.gene_products.push(gene_product);
+    }
+
     pub fn list_of_parameters(&self) -> Vec<String> {
         self.parameters.iter().map(|p| p.id.clone()).collect()
     }
@@ -65,6 +74,10 @@ impl crate::traits::BiologicalModel for Community {
         self.compartments.iter().map(|c| c.id.clone()).collect()
     }
 
+    fn list_of_genes(&self) -> Vec<String> {
+        self.gene_products.iter().map(|g| g.id.clone()).collect()
+    }
+
     fn get_species(&self) -> &Vec<Species> {
         &self.species
     }
@@ -77,12 +90,20 @@ impl crate::traits::BiologicalModel for Community {
         &self.compartments
     }
 
+    fn get_gene_products(&self) -> &Vec<GeneProduct> {
+        &self.gene_products
+    }
+
     fn get_species_by_id(&self, species_id: &str) -> Option<&Species> {
         self.species.iter().find(|s| s.id == species_id)
     }
 
     fn get_reaction_by_id(&self, reaction_id: &str) -> Option<&Reaction> {
         self.reactions.iter().find(|r| r.id == reaction_id)
+    }
+
+    fn get_gene_product_by_id(&self, gene_id: &str) -> Option<&GeneProduct> {
+        self.gene_products.iter().find(|g| g.id == gene_id)
     }
 }
 
@@ -146,12 +167,8 @@ pub fn create_community(name: Option<String>, models: Vec<Model>) -> Community {
             {
                 community.add_species(Species {
                     id: new_id,
-                    name: species.name.clone(),
                     compartment: mapped_compartment,
-                    boundary_condition: species.boundary_condition,
-                    has_only_substance_units: species.has_only_substance_units,
-                    initial_concentration: species.initial_concentration,
-                    initial_amount: species.initial_amount,
+                    ..species.clone()
                 });
             }
         }
@@ -162,6 +179,16 @@ pub fn create_community(name: Option<String>, models: Vec<Model>) -> Community {
                 name: parameter.name.clone(),
                 value: parameter.value,
                 constant: parameter.constant,
+            });
+        }
+
+        // Gene ids must be namespaced too: two MAGs of related organisms routinely
+        // carry the same locus tag, and a collision here would silently merge their
+        // GPRs — and, downstream, their proteomics and transcriptomics evidence.
+        for gene_product in &model.gene_products {
+            community.add_gene_product(GeneProduct {
+                id: prefixed_id(&origin, &gene_product.id),
+                ..gene_product.clone()
             });
         }
 
@@ -177,11 +204,13 @@ pub fn create_community(name: Option<String>, models: Vec<Model>) -> Community {
 
             community.add_reaction(Reaction {
                 id: prefixed_id(&origin, &reaction.id),
-                name: reaction.name.clone(),
                 reactants: reaction.reactants.iter().map(remap_species_ref).collect(),
                 products: reaction.products.iter().map(remap_species_ref).collect(),
-                reversible: reaction.reversible,
-                fast: reaction.fast,
+                gene_association: reaction
+                    .gene_association
+                    .as_ref()
+                    .map(|gpr| gpr.map_genes(&|gene| prefixed_id(&origin, gene))),
+                ..reaction.clone()
             });
         }
 
@@ -240,6 +269,70 @@ mod tests {
     use super::*;
     use crate::traits::BiologicalModel;
 
+    /// Two-compartment single-reaction member, parameterised by origin so the
+    /// tests can build a community from near-identical models.
+    fn member(id: &str, reversible: bool) -> Model {
+        Model {
+            id: Some(id.to_string()),
+            compartments: vec![
+                Compartment {
+                    id: "c".to_string(),
+                    name: Some("cytosol".to_string()),
+                    size: Some(1.0),
+                    spatial_dimensions: Some(3),
+                },
+                Compartment {
+                    id: "e".to_string(),
+                    name: Some("extracellular".to_string()),
+                    size: Some(1.0),
+                    spatial_dimensions: Some(3),
+                },
+            ],
+            species: vec![
+                Species {
+                    id: "glc_c".to_string(),
+                    name: Some("glucose".to_string()),
+                    compartment: "c".to_string(),
+                    ..Default::default()
+                },
+                Species {
+                    id: "glc_e".to_string(),
+                    name: Some("glucose external".to_string()),
+                    compartment: "e".to_string(),
+                    boundary_condition: true,
+                    ..Default::default()
+                },
+            ],
+            reactions: vec![Reaction {
+                id: "R1".to_string(),
+                name: Some("uptake".to_string()),
+                reactants: vec![SpeciesReference {
+                    species: "glc_e".to_string(),
+                    stoichiometry: Some(1.0),
+                    role: "reactant".to_string(),
+                }],
+                products: vec![SpeciesReference {
+                    species: "glc_c".to_string(),
+                    stoichiometry: Some(1.0),
+                    role: "product".to_string(),
+                }],
+                reversible,
+                lower_bound: Some(0.0),
+                upper_bound: Some(10.0),
+                objective_coefficient: 1.0,
+                // Deliberately the same locus tag in both members.
+                gene_association: Some(Gpr::Gene("b0001".to_string())),
+                ..Default::default()
+            }],
+            gene_products: vec![GeneProduct {
+                id: "b0001".to_string(),
+                label: Some("thrA".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_community_creation() {
         let community = Community::new(Some("Test Community".to_string()));
@@ -249,6 +342,7 @@ mod tests {
         assert!(community.species.is_empty());
         assert!(community.parameters.is_empty());
         assert!(community.reactions.is_empty());
+        assert!(community.gene_products.is_empty());
     }
 
     #[test]
@@ -257,10 +351,7 @@ mod tests {
         let model = Model {
             id: Some("model1".to_string()),
             name: Some("Model 1".to_string()),
-            compartments: Vec::new(),
-            species: Vec::new(),
-            parameters: Vec::new(),
-            reactions: Vec::new(),
+            ..Default::default()
         };
         community.add_member(model.clone());
         assert_eq!(community.members.len(), 1);
@@ -290,16 +381,13 @@ mod tests {
     #[test]
     fn test_get_species_by_id() {
         let mut community = Community::new(None);
-        let species = Species {
+        community.add_species(Species {
             id: "species1".to_string(),
             name: Some("Species 1".to_string()),
             compartment: "comp1".to_string(),
             initial_amount: Some(10.0),
-            initial_concentration: None,
-            boundary_condition: false,
-            has_only_substance_units: false,
-        };
-        community.add_species(species.clone());
+            ..Default::default()
+        });
         let retrieved_species = community.get_species_by_id("species1");
         assert!(retrieved_species.is_some());
         assert_eq!(retrieved_species.unwrap().id, "species1".to_string());
@@ -307,119 +395,7 @@ mod tests {
 
     #[test]
     fn test_create_community_merges_models_with_origin_prefix() {
-        let model_a = Model {
-            id: Some("ecoli".to_string()),
-            name: Some("E. coli".to_string()),
-            compartments: vec![
-                Compartment {
-                    id: "c".to_string(),
-                    name: Some("cytosol".to_string()),
-                    size: Some(1.0),
-                    spatial_dimensions: Some(3),
-                },
-                Compartment {
-                    id: "e".to_string(),
-                    name: Some("extracellular".to_string()),
-                    size: Some(1.0),
-                    spatial_dimensions: Some(3),
-                },
-            ],
-            species: vec![
-                Species {
-                    id: "glc_c".to_string(),
-                    name: Some("glucose".to_string()),
-                    compartment: "c".to_string(),
-                    boundary_condition: false,
-                    has_only_substance_units: false,
-                    initial_concentration: None,
-                    initial_amount: Some(1.0),
-                },
-                Species {
-                    id: "glc_e".to_string(),
-                    name: Some("glucose external".to_string()),
-                    compartment: "e".to_string(),
-                    boundary_condition: true,
-                    has_only_substance_units: false,
-                    initial_concentration: None,
-                    initial_amount: Some(1.0),
-                },
-            ],
-            parameters: vec![],
-            reactions: vec![Reaction {
-                id: "R1".to_string(),
-                name: Some("uptake".to_string()),
-                reactants: vec![SpeciesReference {
-                    species: "glc_e".to_string(),
-                    stoichiometry: Some(1.0),
-                    role: "reactant".to_string(),
-                }],
-                products: vec![SpeciesReference {
-                    species: "glc_c".to_string(),
-                    stoichiometry: Some(1.0),
-                    role: "product".to_string(),
-                }],
-                reversible: false,
-                fast: false,
-            }],
-        };
-
-        let model_b = Model {
-            id: Some("yeast".to_string()),
-            name: Some("Yeast".to_string()),
-            compartments: vec![
-                Compartment {
-                    id: "c".to_string(),
-                    name: Some("cytosol".to_string()),
-                    size: Some(1.0),
-                    spatial_dimensions: Some(3),
-                },
-                Compartment {
-                    id: "e".to_string(),
-                    name: Some("extracellular".to_string()),
-                    size: Some(1.0),
-                    spatial_dimensions: Some(3),
-                },
-            ],
-            species: vec![
-                Species {
-                    id: "glc_c".to_string(),
-                    name: Some("glucose".to_string()),
-                    compartment: "c".to_string(),
-                    boundary_condition: false,
-                    has_only_substance_units: false,
-                    initial_concentration: None,
-                    initial_amount: Some(2.0),
-                },
-                Species {
-                    id: "glc_e".to_string(),
-                    name: Some("glucose external".to_string()),
-                    compartment: "e".to_string(),
-                    boundary_condition: true,
-                    has_only_substance_units: false,
-                    initial_concentration: None,
-                    initial_amount: Some(1.0),
-                },
-            ],
-            parameters: vec![],
-            reactions: vec![Reaction {
-                id: "R1".to_string(),
-                name: Some("uptake".to_string()),
-                reactants: vec![SpeciesReference {
-                    species: "glc_e".to_string(),
-                    stoichiometry: Some(1.0),
-                    role: "reactant".to_string(),
-                }],
-                products: vec![SpeciesReference {
-                    species: "glc_c".to_string(),
-                    stoichiometry: Some(1.0),
-                    role: "product".to_string(),
-                }],
-                reversible: true,
-                fast: false,
-            }],
-        };
-
-        let community = create_community(None, vec![model_a, model_b]);
+        let community = create_community(None, vec![member("ecoli", false), member("yeast", true)]);
 
         assert_eq!(community.members[0].id, Some("ecoli".to_string()));
         assert_eq!(community.members[1].id, Some("yeast".to_string()));
@@ -441,5 +417,39 @@ mod tests {
 
         let medium_species = community.get_species_by_id("glc_e").unwrap();
         assert_eq!(medium_species.compartment, "m");
+    }
+
+    #[test]
+    fn merging_preserves_fbc_fields() {
+        let community = create_community(None, vec![member("ecoli", false)]);
+        let reaction = community.get_reaction_by_id("R1__ecoli").unwrap();
+
+        assert_eq!(reaction.bounds(), (0.0, 10.0));
+        assert_eq!(reaction.objective_coefficient, 1.0);
+        assert_eq!(reaction.name, Some("uptake".to_string()));
+    }
+
+    #[test]
+    fn merging_namespaces_gene_ids_so_shared_locus_tags_do_not_collide() {
+        // Both members carry gene `b0001`. Without namespacing they would merge,
+        // and per-member proteomics evidence would be attributed to both.
+        let community = create_community(None, vec![member("ecoli", false), member("yeast", true)]);
+
+        assert_eq!(community.gene_products.len(), 2);
+        assert!(community.get_gene_product_by_id("b0001__ecoli").is_some());
+        assert!(community.get_gene_product_by_id("b0001__yeast").is_some());
+        assert!(community.get_gene_product_by_id("b0001").is_none());
+
+        // ...and the GPRs must point at the namespaced ids, not the originals.
+        let ecoli_reaction = community.get_reaction_by_id("R1__ecoli").unwrap();
+        assert_eq!(
+            ecoli_reaction.gene_association,
+            Some(Gpr::Gene("b0001__ecoli".to_string()))
+        );
+        let yeast_reaction = community.get_reaction_by_id("R1__yeast").unwrap();
+        assert_eq!(
+            yeast_reaction.gene_association,
+            Some(Gpr::Gene("b0001__yeast".to_string()))
+        );
     }
 }
